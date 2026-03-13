@@ -429,3 +429,170 @@ class GaussianModel:
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)
         self.denom[update_filter] += 1
+
+    def extract_mesh(self, path, resolution=256, density_threshold=1.0):
+        """
+        Extract a triangulated 3-D mesh from the trained Gaussian model using
+        marching cubes applied to the accumulated Gaussian Opacity Field (GOF).
+
+        The density at every voxel centre is computed as the sum of all
+        Gaussian contributions:
+
+            f(x) = Σ_i  α_i · exp(−½ · (x−μ_i)ᵀ Σ_i⁻¹ (x−μ_i))
+
+        where α_i is the learned opacity, μ_i is the Gaussian centre and
+        Σ_i = Rᵢ diag(sᵢ²) Rᵢᵀ is the full 3-D covariance.
+
+        This follows the approach introduced in:
+            "Gaussian Opacity Fields: Efficient Adaptive Surface Reconstruction
+             in Unbounded Scenes", Yu et al., SIGGRAPH Asia 2024.
+
+        Args:
+            path (str): Output file path. The format is inferred from the
+                extension (e.g. ``mesh.ply``, ``mesh.obj``).
+            resolution (int): Voxel grid resolution along each axis
+                (default: 256).  Increase for finer geometry; decrease for
+                speed.
+            density_threshold (float): Isosurface level for marching cubes
+                (default: 1.0).  Lowered automatically when the maximum field
+                value falls below this threshold.
+        """
+        import numpy as np
+        from tqdm import tqdm
+        from skimage import measure
+        import trimesh
+        from scipy.spatial import cKDTree
+
+        # ── retrieve and prepare Gaussian parameters ─────────────────────────
+        xyz        = self.get_xyz.detach()          # (N, 3)
+        opacity    = self.get_opacity.detach()      # (N, 1)
+        scaling    = self.get_scaling.detach()      # (N, 3)
+        rotation_q = self.get_rotation.detach()     # (N, 4)
+
+        # Rotation matrices R:  (N, 3, 3)
+        R = build_rotation(rotation_q)
+
+        # Inverse-covariance matrices:  Σ⁻¹ = R diag(1/s²) Rᵀ
+        #   (R * s_inv²[…, None, :]) computes R diag(1/s²) row-wise; then @Rᵀ.
+        S_inv_sq  = 1.0 / (scaling ** 2 + 1e-8)          # (N, 3)
+        Sigma_inv = torch.bmm(
+            R * S_inv_sq.unsqueeze(1),
+            R.transpose(1, 2),
+        )                                                  # (N, 3, 3)
+
+        # Move everything to CPU / NumPy for the grid computation
+        xyz_np        = xyz.cpu().numpy()                          # (N, 3)
+        opacity_np    = opacity.cpu().numpy().squeeze(-1)          # (N,)
+        Sigma_inv_np  = Sigma_inv.cpu().numpy()                    # (N, 3, 3)
+        scaling_np    = scaling.cpu().numpy()                      # (N, 3)
+
+        # ── voxel grid bounds ─────────────────────────────────────────────────
+        max_scale_per_gaussian = scaling_np.max(axis=1)            # (N,)
+        pad     = 0.1 * max_scale_per_gaussian.mean()
+        xyz_min = xyz_np.min(axis=0) - pad
+        xyz_max = xyz_np.max(axis=0) + pad
+        step    = (xyz_max - xyz_min) / resolution
+
+        # Cell-centre coordinates along every axis
+        x_vals = xyz_min[0] + (np.arange(resolution) + 0.5) * step[0]
+        y_vals = xyz_min[1] + (np.arange(resolution) + 0.5) * step[1]
+        z_vals = xyz_min[2] + (np.arange(resolution) + 0.5) * step[2]
+
+        # ── splat each Gaussian onto the density grid ─────────────────────────
+        density        = np.zeros((resolution, resolution, resolution), dtype=np.float32)
+        sigma_truncate = 3.0                          # keep contributions within 3-σ
+        max_radii      = sigma_truncate * max_scale_per_gaussian  # (N,)
+
+        print(
+            f"[extract_mesh] Building {resolution}³ density field "
+            f"from {len(xyz_np):,} Gaussians …"
+        )
+        for i in tqdm(range(len(xyz_np))):
+            mu    = xyz_np[i]
+            alpha = opacity_np[i]
+            r     = max_radii[i]
+            Si    = Sigma_inv_np[i]  # (3, 3)
+
+            # Voxel-index range for this Gaussian's 3-σ bounding box
+            xi0 = max(0,          int((mu[0] - r - xyz_min[0]) / step[0]))
+            xi1 = min(resolution, int((mu[0] + r - xyz_min[0]) / step[0]) + 2)
+            yi0 = max(0,          int((mu[1] - r - xyz_min[1]) / step[1]))
+            yi1 = min(resolution, int((mu[1] + r - xyz_min[1]) / step[1]) + 2)
+            zi0 = max(0,          int((mu[2] - r - xyz_min[2]) / step[2]))
+            zi1 = min(resolution, int((mu[2] + r - xyz_min[2]) / step[2]) + 2)
+
+            nx, ny, nz = xi1 - xi0, yi1 - yi0, zi1 - zi0
+            if nx <= 0 or ny <= 0 or nz <= 0:
+                continue
+
+            # World-space positions of all voxels in the bounding box (K, 3)
+            ppx, ppy, ppz = np.meshgrid(
+                x_vals[xi0:xi1], y_vals[yi0:yi1], z_vals[zi0:zi1],
+                indexing='ij',
+            )
+            diff = np.stack(
+                [ppx.ravel() - mu[0], ppy.ravel() - mu[1], ppz.ravel() - mu[2]],
+                axis=-1,
+            )  # (K, 3)
+
+            # Squared Mahalanobis distance: dᵀ Σ⁻¹ d
+            tmp     = diff @ Si           # (K, 3)
+            maha_sq = (tmp * diff).sum(axis=-1)  # (K,)
+
+            # Truncate to the 3-σ support region
+            valid = maha_sq < sigma_truncate ** 2
+            if not valid.any():
+                continue
+
+            g         = alpha * np.exp(-0.5 * maha_sq[valid])
+            valid_idx = np.where(valid)[0]
+            xi_idx    = valid_idx // (ny * nz) + xi0
+            yi_idx    = (valid_idx // nz) % ny  + yi0
+            zi_idx    = valid_idx % nz           + zi0
+            np.add.at(density, (xi_idx, yi_idx, zi_idx), g)
+
+        # ── marching cubes ────────────────────────────────────────────────────
+        max_density = float(density.max())
+        if max_density <= density_threshold:
+            density_threshold = max_density * 0.5
+            print(
+                f"[extract_mesh] Max density ({max_density:.4f}) is below the "
+                f"requested threshold; adjusted to {density_threshold:.4f}."
+            )
+
+        print(f"[extract_mesh] Running marching cubes (threshold={density_threshold:.4f}) …")
+        vertices, faces, normals, _ = measure.marching_cubes(
+            density, level=density_threshold, allow_degenerate=False,
+        )
+
+        # Map grid-index vertices → world coordinates
+        vertices_world = np.column_stack([
+            np.interp(vertices[:, 0], np.arange(resolution), x_vals),
+            np.interp(vertices[:, 1], np.arange(resolution), y_vals),
+            np.interp(vertices[:, 2], np.arange(resolution), z_vals),
+        ])
+
+        # ── vertex colours from nearest Gaussians' DC spherical harmonics ─────
+        tree = cKDTree(xyz_np)
+        _, nn_idx    = tree.query(vertices_world, k=1)
+        features_dc  = self._features_dc.detach().cpu().numpy()[:, 0, :]  # (N, 3)
+        colors_rgb   = np.clip(features_dc + 0.5, 0, 1)                   # SH DC → [0,1]
+        vertex_colors = np.hstack([
+            (colors_rgb[nn_idx] * 255).astype(np.uint8),
+            np.full((len(nn_idx), 1), 255, dtype=np.uint8),
+        ])  # RGBA uint8
+
+        # ── export ────────────────────────────────────────────────────────────
+        mkdir_p(os.path.dirname(path))
+        mesh = trimesh.Trimesh(
+            vertices=vertices_world,
+            faces=faces,
+            vertex_normals=normals,
+            vertex_colors=vertex_colors,
+        )
+        mesh.export(path)
+        print(
+            f"[extract_mesh] Saved → {path}  "
+            f"({len(vertices_world):,} vertices, {len(faces):,} faces)"
+        )
+        return mesh
