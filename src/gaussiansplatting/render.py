@@ -179,7 +179,7 @@ def render_set(model_path, name, iteration, views, gaussians, pipeline, backgrou
             f.write(dsm[:, :, 0], 1)
 
 
-def render_sets(dataset : ModelParams, iteration : int, pipeline : PipelineParams, skip_train : bool, skip_test : bool, opacity_treshold : float = None, resolution: float = 0.5):
+def render_sets(dataset : ModelParams, iteration : int, pipeline : PipelineParams, skip_train : bool, skip_test : bool, opacity_treshold : float = None, resolution: float = 0.5, extract_mesh: bool = False, mesh_resolution: int = 256, mesh_threshold: float = 1.0):
     with torch.no_grad():
         gaussians = GaussianModel(dataset.sh_degree)
         scene = Scene(dataset, gaussians, load_iteration=iteration, shuffle=False)
@@ -205,6 +205,14 @@ def render_sets(dataset : ModelParams, iteration : int, pipeline : PipelineParam
         if not skip_test:
              render_set(dataset.model_path, f"test_op{opacity_treshold}", scene.loaded_iter, scene.getTestCameras(), gaussians, pipeline, background, [scene.scene_shift, scene.scene_scale, scene.scene_n, scene.scene_l], resolution)
 
+        if extract_mesh:
+            import os
+            mesh_path = os.path.join(
+                dataset.model_path,
+                f"mesh_iter{scene.loaded_iter}_res{mesh_resolution}_thr{mesh_threshold}.ply",
+            )
+            gaussians.extract_mesh(mesh_path, resolution=mesh_resolution, density_threshold=mesh_threshold)
+
 if __name__ == "__main__":
     # Set up command line argument parser
     parser = ArgumentParser(description="Testing script parameters")
@@ -216,6 +224,15 @@ if __name__ == "__main__":
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--opacity_treshold", default='')
     parser.add_argument("--res", default=0.5, type=float)
+    parser.add_argument("--extract_mesh", action="store_true",
+                        help="Extract a 3-D mesh via marching cubes on the "
+                             "Gaussian Opacity Field (GOF) after rendering.")
+    parser.add_argument("--mesh_resolution", default=256, type=int,
+                        help="Voxel grid resolution for mesh extraction "
+                             "(default: 256).")
+    parser.add_argument("--mesh_threshold", default=1.0, type=float,
+                        help="Isosurface density threshold for marching cubes "
+                             "(default: 1.0).")
     args = get_combined_args(parser)
     print("Rendering " + args.model_path)
 
@@ -225,4 +242,4 @@ if __name__ == "__main__":
         opacity_treshold = float(args.opacity_treshold)
     else:
         opacity_treshold = None
-    render_sets(model.extract(args), args.iteration, pipeline.extract(args), args.skip_train, args.skip_test, opacity_treshold=opacity_treshold, resolution=args.res)
+    render_sets(model.extract(args), args.iteration, pipeline.extract(args), args.skip_train, args.skip_test, opacity_treshold=opacity_treshold, resolution=args.res, extract_mesh=args.extract_mesh, mesh_resolution=args.mesh_resolution, mesh_threshold=args.mesh_threshold)
